@@ -25,6 +25,7 @@ function silenciarLogsLibsignal() {
   const padroesRuidosos = [
     /^Session error:/,
     /^Failed to decrypt message with any known session/,
+    /^Decrypted message with closed session\.?$/,
     /^Closing session:/,
     /^Opening session:/,
     /^Closing open session in favor of incoming prekey bundle/,
@@ -35,7 +36,7 @@ function silenciarLogsLibsignal() {
     return padroesRuidosos.some((rx) => rx.test(primeiro));
   };
 
-  for (const metodo of ["log", "warn", "error"]) {
+  for (const metodo of ["log", "info", "warn", "error"]) {
     const original = console[metodo].bind(console);
     console[metodo] = (...args) => {
       if (deveIgnorar(args)) return;
@@ -48,8 +49,10 @@ silenciarLogsLibsignal();
 const {
   default: makeWASocket,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isJidBroadcast,
 } = require("@whiskeysockets/baileys");
 const { criarMembro } = require("./Comandos/CacauShowGenerator");
@@ -409,10 +412,21 @@ function logRequest(from, content) {
   console.log(`[REQ] ${from}: ${content}`);
 }
 
+async function obterSocketAtivo(fallbackSock, timeoutMs = 15000) {
+  if (currentSock?.ws?.isOpen) return currentSock;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+    if (currentSock?.ws?.isOpen) return currentSock;
+  }
+  return currentSock || fallbackSock;
+}
+
 async function sendTextWithLog(sock, to, text) {
   const output = String(text);
   console.log(`[RES] ${to}: ${output}`);
-  await sock.sendMessage(to, { text: output });
+  const activeSock = await obterSocketAtivo(sock);
+  await activeSock.sendMessage(to, { text: output });
 }
 
 async function sendImageWithLog(sock, to, imageBuffer, caption = "") {
@@ -423,7 +437,8 @@ async function sendImageWithLog(sock, to, imageBuffer, caption = "") {
   const payload = legenda
     ? { image: imageBuffer, caption: legenda }
     : { image: imageBuffer };
-  await sock.sendMessage(to, payload);
+  const activeSock = await obterSocketAtivo(sock);
+  await activeSock.sendMessage(to, payload);
 }
 
 // ─── Handler de mensagens ─────────────────────────────────────────────────────
@@ -1032,8 +1047,43 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 let lastOpenAt = Date.now();
 let cachedVersion = null;
+let cachedVersionAt = 0;
+let isConnectionOpen = false;
+let bufferingSince = 0;
 const sentMessagesCache = new Map(); // usado pelo getMessage (reenvio/retry)
 const WATCHDOG_MAX_OFFLINE_MS = 5 * 60 * 1000;
+const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const BUFFER_STUCK_MAX_MS = 3000;
+
+// Cache persistente de tentativas de retry entre reconexões (interface NodeCache)
+const msgRetryCounterCache = (() => {
+  const store = new Map();
+  const TTL_MS = 60 * 60 * 1000;
+  return {
+    get(key) {
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (Date.now() > entry.exp) {
+        store.delete(key);
+        return undefined;
+      }
+      return entry.val;
+    },
+    set(key, val) {
+      if (store.size > 2000) {
+        store.delete(store.keys().next().value);
+      }
+      store.set(key, { val, exp: Date.now() + TTL_MS });
+      return true;
+    },
+    del(key) {
+      store.delete(key);
+    },
+    flushAll() {
+      store.clear();
+    },
+  };
+})();
 
 function cacheSentMessage(msg) {
   if (!msg?.key?.id || !msg.message) return;
@@ -1053,7 +1103,7 @@ function encerrarSocket(sock) {
   } catch (_) {}
 }
 
-function agendarReconexao(motivo) {
+function agendarReconexao(motivo, { forcarVersao = false } = {}) {
   if (reconnectTimer) return; // já existe uma reconexão agendada
   reconnectAttempts++;
   const delay = Math.min(3000 * 2 ** (reconnectAttempts - 1), 60000);
@@ -1063,7 +1113,7 @@ function agendarReconexao(motivo) {
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
     try {
-      await connectToWhatsApp();
+      await connectToWhatsApp({ forcarVersao });
     } catch (error) {
       console.error("❌ Erro ao reconectar:", error?.message || error);
       agendarReconexao("erro ao reconectar");
@@ -1071,39 +1121,68 @@ function agendarReconexao(motivo) {
   }, delay);
 }
 
-async function obterVersao() {
-  if (cachedVersion) return cachedVersion;
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    cachedVersion = version;
-  } catch (error) {
-    console.warn("⚠️ Não foi possível buscar a versão do WhatsApp Web:", error?.message);
+async function obterVersao({ forcar = false } = {}) {
+  if (
+    !forcar &&
+    cachedVersion &&
+    Date.now() - cachedVersionAt < VERSION_CACHE_TTL_MS
+  ) {
+    return cachedVersion;
+  }
+
+  // Se forçou atualização (ex: após 405), tenta buscar direto do WhatsApp Web primeiro
+  const fontes = forcar
+    ? [fetchLatestWaWebVersion, fetchLatestBaileysVersion]
+    : [fetchLatestBaileysVersion, fetchLatestWaWebVersion];
+
+  for (const fetcher of fontes) {
+    if (typeof fetcher !== "function") continue;
+    try {
+      const { version, isLatest } = await fetcher();
+      if (Array.isArray(version) && version.length === 3 && (isLatest || !cachedVersion)) {
+        cachedVersion = version;
+        cachedVersionAt = Date.now();
+        return cachedVersion;
+      }
+    } catch (error) {
+      console.warn("⚠️ Falha ao buscar versão do WhatsApp Web:", error?.message);
+    }
   }
   return cachedVersion || undefined;
 }
 
-async function connectToWhatsApp() {
+async function connectToWhatsApp({ forcarVersao = false } = {}) {
   // Garante que o socket anterior está realmente morto antes de abrir outro
   encerrarSocket(currentSock);
   currentSock = null;
+  isConnectionOpen = false;
+  bufferingSince = 0;
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-  const version = await obterVersao();
+  const version = await obterVersao({ forcar: forcarVersao });
+  const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "silent" });
 
   const nomeConexao = getConnectionName();
-  console.log(`🔌 Conectando ao WhatsApp como: "${nomeConexao}"`);
+  console.log(
+    `🔌 Conectando ao WhatsApp como: "${nomeConexao}"${version ? ` (WA v${version.join(".")})` : ""}`
+  );
 
   const sock = makeWASocket({
     ...(version ? { version } : {}),
-    auth: state,
-    // Logger silencioso — mude para 'info' ou 'debug' se quiser mais detalhes
-    logger: pino({ level: "silent" }),
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+    },
+    logger: baileysLogger,
     printQRInTerminal: false, // exibimos manualmente via qrcode-terminal
     browser: [nomeConexao, "Chrome", "1.0.0"],
     syncFullHistory: false,
+    shouldSyncHistoryMessage: () => false,
+    fireInitQueries: false,
     markOnlineOnConnect: false,
     keepAliveIntervalMs: 20000,
     connectTimeoutMs: 60000,
+    msgRetryCounterCache,
     shouldIgnoreJid: (jid) => isJidBroadcast(jid),
     getMessage: async (key) => sentMessagesCache.get(key.id),
   });
@@ -1129,9 +1208,12 @@ async function connectToWhatsApp() {
     }
 
     if (connection === "close") {
+      isConnectionOpen = false;
+      bufferingSince = 0;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const errMsg = lastDisconnect?.error?.message || "";
       console.log(
-        `🔌 Conexão encerrada (código ${statusCode}) em ${new Date().toISOString()}`
+        `🔌 Conexão encerrada (código ${statusCode}${errMsg ? ` - ${errMsg}` : ""}) em ${new Date().toISOString()}`
       );
 
       encerrarSocket(sock);
@@ -1154,11 +1236,20 @@ async function connectToWhatsApp() {
         return;
       }
 
+      if (statusCode === 405) {
+        // Versão do WhatsApp Web rejeitada: invalida cache para buscar nova versão na reconexão
+        cachedVersion = null;
+        cachedVersionAt = 0;
+        agendarReconexao(`código ${statusCode}`, { forcarVersao: true });
+        return;
+      }
+
       agendarReconexao(`código ${statusCode}`);
     }
 
     if (connection === "open") {
       reconnectAttempts = 0;
+      isConnectionOpen = true;
       lastOpenAt = Date.now();
       console.log(
         `✅ Allysongs Bot conectado ao WhatsApp com sucesso! (${new Date().toISOString()})`
@@ -1168,6 +1259,14 @@ async function connectToWhatsApp() {
         sendTextWithLog,
       });
       iniciarAgendadorDiarioCampanha();
+
+      // Garante que o buffer inicial de eventos do Baileys não fique preso após abrir conexão
+      setTimeout(() => {
+        if (sock === currentSock && sock.ev?.isBuffering?.()) {
+          console.log("🧹 Liberando buffer inicial de eventos do Baileys...");
+          sock.ev.flush();
+        }
+      }, 3000);
     }
   });
 
@@ -1186,6 +1285,26 @@ async function connectToWhatsApp() {
     }
   });
 }
+
+// Guard anti-buffer-preso: no Baileys 6.7.24, createBufferedFunction (usado em upsertMessage)
+// ativa ev.buffer() e não chama ev.flush() no finally. Se o buffer ficar preso com a conexão
+// aberta, nenhuma mensagem chega em messages.upsert. Este timer libera automaticamente.
+setInterval(() => {
+  if (!isConnectionOpen || !currentSock?.ws?.isOpen) {
+    bufferingSince = 0;
+    return;
+  }
+  if (currentSock.ev?.isBuffering?.()) {
+    if (!bufferingSince) {
+      bufferingSince = Date.now();
+    } else if (Date.now() - bufferingSince >= BUFFER_STUCK_MAX_MS) {
+      currentSock.ev.flush();
+      bufferingSince = 0;
+    }
+  } else {
+    bufferingSince = 0;
+  }
+}, 2000).unref();
 
 // Watchdog: se ficar muito tempo sem conexão aberta, sai e deixa o pm2 reiniciar
 setInterval(() => {
