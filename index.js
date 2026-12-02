@@ -1151,6 +1151,95 @@ async function obterVersao({ forcar = false } = {}) {
   return cachedVersion || undefined;
 }
 
+const MAX_SIGNAL_SESSIONS_PER_FILE = 15;
+
+// Poda sessões Signal fechadas em excesso dentro de um SessionRecord.
+// Sem isso, arquivos como session-*.json podem crescer para 400KB+ (500 sessões) e
+// travar a CPU do Node em 95%+ durante decryptWithSessions, derrubando o keepAlive (408).
+function podarSessaoSignal(sessionObj, maxSessoes = MAX_SIGNAL_SESSIONS_PER_FILE) {
+  if (!sessionObj || typeof sessionObj !== "object" || !sessionObj._sessions) {
+    return sessionObj;
+  }
+  const entries = Object.entries(sessionObj._sessions);
+  if (entries.length <= maxSessoes) return sessionObj;
+
+  const abertas = [];
+  const fechadas = [];
+  for (const [k, v] of entries) {
+    if (v?.indexInfo?.closed === -1) {
+      abertas.push([k, v]);
+    } else {
+      fechadas.push([k, v]);
+    }
+  }
+
+  fechadas.sort((a, b) => {
+    const ta = a[1]?.indexInfo?.closed || a[1]?.indexInfo?.used || a[1]?.indexInfo?.created || 0;
+    const tb = b[1]?.indexInfo?.closed || b[1]?.indexInfo?.used || b[1]?.indexInfo?.created || 0;
+    return tb - ta;
+  });
+
+  const limiteFechadas = Math.max(0, maxSessoes - abertas.length);
+  const mantidas = [...abertas, ...fechadas.slice(0, limiteFechadas)];
+  const novoMapa = {};
+  for (const [k, v] of mantidas) {
+    novoMapa[k] = v;
+  }
+  return { ...sessionObj, _sessions: novoMapa };
+}
+
+function criarKeyStoreComPoda(baseKeys) {
+  return {
+    async get(type, ids) {
+      const data = await baseKeys.get(type, ids);
+      if (type === "session" && data) {
+        for (const id of Object.keys(data)) {
+          if (data[id]) {
+            data[id] = podarSessaoSignal(data[id]);
+          }
+        }
+      }
+      return data;
+    },
+    async set(data) {
+      if (data?.session) {
+        const podado = {};
+        for (const [id, val] of Object.entries(data.session)) {
+          podado[id] = val ? podarSessaoSignal(val) : val;
+        }
+        return baseKeys.set({ ...data, session: podado });
+      }
+      return baseKeys.set(data);
+    },
+  };
+}
+
+function limparSessoesInchadasNoDisco() {
+  try {
+    if (!fs.existsSync(AUTH_FOLDER)) return;
+    const files = fs.readdirSync(AUTH_FOLDER);
+    for (const file of files) {
+      if (!file.startsWith("session-") || !file.endsWith(".json")) continue;
+      const fullPath = path.join(AUTH_FOLDER, file);
+      const stat = fs.statSync(fullPath);
+      if (stat.size < 25 * 1024) continue;
+      const raw = fs.readFileSync(fullPath, "utf8");
+      const parsed = JSON.parse(raw);
+      const antes = Object.keys(parsed?._sessions || {}).length;
+      if (antes > MAX_SIGNAL_SESSIONS_PER_FILE) {
+        const podado = podarSessaoSignal(parsed);
+        fs.writeFileSync(fullPath, JSON.stringify(podado), "utf8");
+        const depois = Object.keys(podado._sessions || {}).length;
+        console.log(
+          `🧹 Sessão Signal podada em disco: ${file} (${antes} → ${depois} sessões, ${Math.round(stat.size / 1024)}KB)`
+        );
+      }
+    }
+  } catch (err) {
+    console.warn("⚠️ Aviso ao podar sessões Signal no disco:", err?.message);
+  }
+}
+
 async function connectToWhatsApp({ forcarVersao = false } = {}) {
   // Garante que o socket anterior está realmente morto antes de abrir outro
   encerrarSocket(currentSock);
@@ -1158,6 +1247,7 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
   isConnectionOpen = false;
   bufferingSince = 0;
 
+  limparSessoesInchadasNoDisco();
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
   const version = await obterVersao({ forcar: forcarVersao });
   const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "silent" });
@@ -1171,7 +1261,7 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
     ...(version ? { version } : {}),
     auth: {
       creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+      keys: makeCacheableSignalKeyStore(criarKeyStoreComPoda(state.keys), baileysLogger),
     },
     logger: baileysLogger,
     printQRInTerminal: false, // exibimos manualmente via qrcode-terminal
