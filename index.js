@@ -1196,6 +1196,60 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
     return sent;
   };
 
+  // Envia ACK para stanzas top-level <status> que o Baileys 6.7.24 não trata
+  // (evita queda periódica com código 500 a cada ~50 minutos)
+  sock.ws.on("CB:status", (node) => {
+    const attrs = node?.attrs || {};
+    if (!attrs.id || !attrs.from) return;
+    const ackAttrs = {
+      id: attrs.id,
+      to: attrs.from,
+      class: "status",
+    };
+    if (attrs.participant) ackAttrs.participant = attrs.participant;
+    if (attrs.type) ackAttrs.type = attrs.type;
+    sock.sendNode({ tag: "ack", attrs: ackAttrs }).catch(() => {});
+  });
+
+  // Drena fila offline em lotes contínuos até receber CB:ib,,offline
+  // (no Baileys 6.7.24 ele só pede 1 lote de 100 e trava quando há muitos itens offline)
+  let offlineDrainTimer = null;
+  const pararDrainOffline = () => {
+    if (offlineDrainTimer) {
+      clearInterval(offlineDrainTimer);
+      offlineDrainTimer = null;
+    }
+  };
+  sock.ws.on("CB:ib,,offline_preview", (node) => {
+    const prev = node?.content?.[0]?.attrs || {};
+    const total = Number(prev.count || 0);
+    if (total > 100) {
+      console.log(`📥 Drenando fila offline do WhatsApp (${total} itens)...`);
+      pararDrainOffline();
+      offlineDrainTimer = setInterval(() => {
+        if (sock !== currentSock || !sock.ws?.isOpen) {
+          pararDrainOffline();
+          return;
+        }
+        sock
+          .sendNode({
+            tag: "ib",
+            attrs: {},
+            content: [{ tag: "offline_batch", attrs: { count: "500" } }],
+          })
+          .catch(() => {});
+      }, 2500);
+      offlineDrainTimer.unref?.();
+    }
+  });
+  sock.ws.on("CB:ib,,offline", (node) => {
+    const cnt = Number(node?.content?.[0]?.attrs?.count || 0);
+    if (offlineDrainTimer) {
+      console.log(`✅ Fila offline concluída (${cnt} itens processados).`);
+    }
+    pararDrainOffline();
+  });
+
   sock.ev.on("connection.update", async (update) => {
     if (sock !== currentSock) return; // evento de um socket antigo: ignora
 
@@ -1208,6 +1262,7 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
     }
 
     if (connection === "close") {
+      pararDrainOffline();
       isConnectionOpen = false;
       bufferingSince = 0;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
