@@ -1182,6 +1182,8 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
     markOnlineOnConnect: false,
     keepAliveIntervalMs: 20000,
     connectTimeoutMs: 60000,
+    retryRequestDelayMs: 50,
+    maxMsgRetryCount: 2,
     msgRetryCounterCache,
     shouldIgnoreJid: (jid) => isJidBroadcast(jid),
     getMessage: async (key) => sentMessagesCache.get(key.id),
@@ -1214,23 +1216,32 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
   // Drena fila offline em lotes contínuos até receber CB:ib,,offline
   // (no Baileys 6.7.24 ele só pede 1 lote de 100 e trava quando há muitos itens offline)
   let offlineDrainTimer = null;
+  let offlineDrainBatches = 0;
   const pararDrainOffline = () => {
     if (offlineDrainTimer) {
       clearInterval(offlineDrainTimer);
       offlineDrainTimer = null;
     }
+    offlineDrainBatches = 0;
   };
   sock.ws.on("CB:ib,,offline_preview", (node) => {
     const prev = node?.content?.[0]?.attrs || {};
     const total = Number(prev.count || 0);
     if (total > 100) {
-      console.log(`📥 Drenando fila offline do WhatsApp (${total} itens)...`);
+      console.log(
+        `📥 Drenando fila offline do WhatsApp (${total} itens: msg=${prev.message || 0}, receipt=${prev.receipt || 0}, notif=${prev.notification || 0}, status=${prev.status || 0})...`
+      );
       pararDrainOffline();
       offlineDrainTimer = setInterval(() => {
-        if (sock !== currentSock || !sock.ws?.isOpen) {
+        if (
+          sock !== currentSock ||
+          !sock.ws?.isOpen ||
+          offlineDrainBatches >= 25
+        ) {
           pararDrainOffline();
           return;
         }
+        offlineDrainBatches++;
         sock
           .sendNode({
             tag: "ib",
@@ -1238,7 +1249,7 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
             content: [{ tag: "offline_batch", attrs: { count: "500" } }],
           })
           .catch(() => {});
-      }, 2500);
+      }, 6000);
       offlineDrainTimer.unref?.();
     }
   });
@@ -1248,6 +1259,23 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
       console.log(`✅ Fila offline concluída (${cnt} itens processados).`);
     }
     pararDrainOffline();
+  });
+
+  // Guarda attrs de mensagens offline antigas (> 5 min) para enviar ACK caso falhem
+  // na descriptografia (CIPHERTEXT). Sem ACK, o WhatsApp mantém mensagens antigas
+  // indecifráveis presas na fila e derruba o socket a cada 50 min com Stream Errored (ack).
+  const oldOfflineMsgAttrs = new Map();
+  sock.ws.on("CB:message", (node) => {
+    const attrs = node?.attrs;
+    if (!attrs?.id || !attrs?.from || !attrs?.offline) return;
+    const msgTs = Number(attrs.t || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (msgTs && nowSec - msgTs > 300) {
+      if (oldOfflineMsgAttrs.size > 3000) {
+        oldOfflineMsgAttrs.delete(oldOfflineMsgAttrs.keys().next().value);
+      }
+      oldOfflineMsgAttrs.set(attrs.id, attrs);
+    }
   });
 
   sock.ev.on("connection.update", async (update) => {
@@ -1334,6 +1362,24 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
   sock.ev.on("messages.upsert", ({ messages, type }) => {
     if (type !== "notify" && type !== "append") return;
     for (const msg of messages) {
+      // Se for uma mensagem offline antiga (>5min) que falhou na descriptografia (CIPHERTEXT = 2),
+      // envia ACK para o WhatsApp removê-la da fila e não derrubar o socket com erro 500 (ack)
+      const msgId = msg?.key?.id;
+      if (msgId && oldOfflineMsgAttrs.has(msgId)) {
+        const rawAttrs = oldOfflineMsgAttrs.get(msgId);
+        oldOfflineMsgAttrs.delete(msgId);
+        if (!msg.message && msg.messageStubType === 2 && sock === currentSock && sock.ws?.isOpen) {
+          const ackAttrs = {
+            id: rawAttrs.id,
+            to: rawAttrs.from,
+            class: "message",
+          };
+          if (rawAttrs.participant) ackAttrs.participant = rawAttrs.participant;
+          if (rawAttrs.recipient) ackAttrs.recipient = rawAttrs.recipient;
+          sock.sendNode({ tag: "ack", attrs: ackAttrs }).catch(() => {});
+          continue;
+        }
+      }
       handleMessage(sock, msg).catch((error) =>
         console.error("Erro ao processar mensagem:", error)
       );
