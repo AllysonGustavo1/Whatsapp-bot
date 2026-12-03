@@ -5,17 +5,36 @@ const sharp = require("sharp");
 const QRCode = require("qrcode-terminal/vendor/QRCode");
 const QRErrorCorrectLevel = require("qrcode-terminal/vendor/QRCode/QRErrorCorrectLevel");
 
-const API_KEY =
-  "REDACTED_BK_API_KEY";
-const BASIC_AUTH = Buffer.from(
-  "REDACTED_BK_OAUTH_CREDENTIALS"
-).toString("base64");
-const TOKEN_URL =
-  "REDACTED_BK_TOKEN_URL";
-const HOME_BASE_URL =
-  "REDACTED_BK_HOME_BASE_URL";
-const SHAKE_BASE_URL =
-  "REDACTED_BK_SHAKE_BASE_URL";
+function exigirEnv(nome) {
+  const valor = String(process.env[nome] || "").trim();
+  if (!valor) {
+    throw new Error(
+      `Variavel de ambiente ${nome} nao configurada. Defina no .env ou nos GitHub Secrets.`
+    );
+  }
+  return valor;
+}
+
+function getApiKey() {
+  return exigirEnv("BK_API_KEY");
+}
+
+function getBasicAuth() {
+  const raw = exigirEnv("BK_OAUTH_CREDENTIALS");
+  return raw.includes(":") ? Buffer.from(raw).toString("base64") : raw;
+}
+
+function getTokenUrl() {
+  return exigirEnv("BK_TOKEN_URL");
+}
+
+function getHomeBaseUrl() {
+  return exigirEnv("BK_HOME_BASE_URL");
+}
+
+function getShakeBaseUrl() {
+  return exigirEnv("BK_SHAKE_BASE_URL");
+}
 
 function descomprimirBuffer(buf, encoding) {
   return new Promise((resolve) => {
@@ -140,7 +159,7 @@ function oauthHeaders() {
   return {
     Accept: "application/json",
     "Accept-Encoding": "gzip",
-    Authorization: `Basic ${BASIC_AUTH}`,
+    Authorization: `Basic ${getBasicAuth()}`,
     "Content-Type": "application/x-www-form-urlencoded",
     "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 9; SM-G977N Build/LMY48Z)",
   };
@@ -171,7 +190,7 @@ async function renovarToken(refreshToken) {
   }).toString();
 
   const res = await httpRequestJson(
-    TOKEN_URL,
+    getTokenUrl(),
     { method: "POST", headers: oauthHeaders() },
     body
   );
@@ -199,7 +218,7 @@ async function trocarCodePorToken(authCode, codeVerifier) {
   }).toString();
 
   const res = await httpRequestJson(
-    TOKEN_URL,
+    getTokenUrl(),
     { method: "POST", headers: oauthHeaders() },
     body
   );
@@ -225,14 +244,14 @@ function apiHeaders(accessToken) {
     Authorization: `Bearer ${accessToken}`,
     "Content-Type": "application/json; charset=UTF-8",
     "User-Agent": "okhttp/5.0.0-alpha.2",
-    "x-api-key": API_KEY,
+    "x-api-key": getApiKey(),
   };
 }
 
 async function consultarHomeGrelha(accessToken, customerId) {
   if (!customerId) throw new Error("customerId ausente ao consultar Home Grelha.");
   return httpRequestJson(
-    `${HOME_BASE_URL}/${customerId}`,
+    `${getHomeBaseUrl()}/${customerId}`,
     {
       method: "GET",
       headers: apiHeaders(accessToken),
@@ -244,7 +263,7 @@ async function consultarHomeGrelha(accessToken, customerId) {
 
 async function abrirGrelha(accessToken, customerId) {
   if (!customerId) throw new Error("customerId ausente ao consultar Grelha.");
-  return httpRequestJson(`${SHAKE_BASE_URL}/${customerId}`, {
+  return httpRequestJson(`${getShakeBaseUrl()}/${customerId}`, {
     method: "GET",
     headers: apiHeaders(accessToken),
   });
@@ -254,7 +273,7 @@ async function girarGrelha(accessToken, customerId) {
   if (!customerId) throw new Error("customerId ausente ao girar Grelha.");
   const body = JSON.stringify({ idCustomer: customerId });
   return httpRequestJson(
-    SHAKE_BASE_URL,
+    getShakeBaseUrl(),
     {
       method: "POST",
       headers: apiHeaders(accessToken),
@@ -528,11 +547,11 @@ async function gerarQrCodePngBuffer(codigoTexto, { qrCodeBase64 = null } = {}) {
 }
 
 module.exports = {
-  API_KEY,
-  BASIC_AUTH,
-  TOKEN_URL,
-  HOME_BASE_URL,
-  SHAKE_BASE_URL,
+  getApiKey,
+  getBasicAuth,
+  getTokenUrl,
+  getHomeBaseUrl,
+  getShakeBaseUrl,
   httpRequestJson,
   decodificarJwt,
   tokenEstaExpirado,

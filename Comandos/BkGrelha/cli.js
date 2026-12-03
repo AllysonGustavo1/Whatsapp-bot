@@ -1,13 +1,6 @@
 #!/usr/bin/env node
 const path = require("path");
 const fs = require("fs");
-const {
-  buildBkHelpMessage,
-  executarGiroGrelha,
-  listarContasStatus,
-  executarAdicionarContas,
-  executarCriarContasBk,
-} = require("./index");
 
 // Carrega .env da raiz se existir
 function carregarEnvRaiz() {
@@ -26,6 +19,16 @@ function carregarEnvRaiz() {
     }
   }
 }
+
+carregarEnvRaiz();
+
+const {
+  buildBkHelpMessage,
+  executarGiroGrelha,
+  listarContasStatus,
+  executarAdicionarContas,
+  executarCriarContasBk,
+} = require("./index");
 
 function extrairFlags(args) {
   let arquivoTxt = null;

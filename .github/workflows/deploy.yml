@@ -12,11 +12,22 @@ jobs:
     steps:
       - name: Atualizar bot na VPS via SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          BK_API_KEY: ${{ secrets.BK_API_KEY }}
+          BK_OAUTH_CREDENTIALS: ${{ secrets.BK_OAUTH_CREDENTIALS }}
+          BK_TOKEN_URL: ${{ secrets.BK_TOKEN_URL }}
+          BK_HOME_BASE_URL: ${{ secrets.BK_HOME_BASE_URL }}
+          BK_SHAKE_BASE_URL: ${{ secrets.BK_SHAKE_BASE_URL }}
+          BK_AUTH_URL: ${{ secrets.BK_AUTH_URL }}
+          BK_CUSTOMER_API_BASE: ${{ secrets.BK_CUSTOMER_API_BASE }}
+          BK_CUSTOMER_API_KEY: ${{ secrets.BK_CUSTOMER_API_KEY }}
+          BK_CUSTOMER_API_TOKEN: ${{ secrets.BK_CUSTOMER_API_TOKEN }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
+          envs: BK_API_KEY,BK_OAUTH_CREDENTIALS,BK_TOKEN_URL,BK_HOME_BASE_URL,BK_SHAKE_BASE_URL,BK_AUTH_URL,BK_CUSTOMER_API_BASE,BK_CUSTOMER_API_KEY,BK_CUSTOMER_API_TOKEN
           script: |
             set -e
             export PATH="$HOME/.nvm/versions/node/$(ls -1 $HOME/.nvm/versions/node 2>/dev/null | tail -n 1)/bin:$PATH" 2>/dev/null || true
@@ -33,8 +44,61 @@ jobs:
             cd "$APP_DIR"
 
             BEFORE_PKG=$(git rev-parse HEAD:package.json 2>/dev/null || true)
-            git pull --ff-only origin main
+            git fetch origin main
+            git reset --hard origin/main
             AFTER_PKG=$(git rev-parse HEAD:package.json 2>/dev/null || true)
+
+            node -e '
+              const fs = require("fs");
+              const keys = [
+                "BK_API_KEY",
+                "BK_OAUTH_CREDENTIALS",
+                "BK_TOKEN_URL",
+                "BK_HOME_BASE_URL",
+                "BK_SHAKE_BASE_URL",
+                "BK_AUTH_URL",
+                "BK_CUSTOMER_API_BASE",
+                "BK_CUSTOMER_API_KEY",
+                "BK_CUSTOMER_API_TOKEN"
+              ];
+              const envPath = ".env";
+              const lines = fs.existsSync(envPath)
+                ? fs.readFileSync(envPath, "utf8").split(/\r?\n/)
+                : [];
+              const map = new Map();
+              const order = [];
+              for (const line of lines) {
+                const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+                if (m) {
+                  map.set(m[1], line);
+                  order.push({ type: "kv", key: m[1] });
+                } else {
+                  order.push({ type: "raw", line });
+                }
+              }
+              for (const k of keys) {
+                const v = process.env[k];
+                if (!v) continue;
+                const entry = `${k}=${v}`;
+                if (map.has(k)) {
+                  map.set(k, entry);
+                } else {
+                  map.set(k, entry);
+                  order.push({ type: "kv", key: k });
+                }
+              }
+              const seen = new Set();
+              const out = [];
+              for (const item of order) {
+                if (item.type === "raw") {
+                  out.push(item.line);
+                } else if (!seen.has(item.key)) {
+                  seen.add(item.key);
+                  out.push(map.get(item.key));
+                }
+              }
+              fs.writeFileSync(envPath, out.join("\n").replace(/\n+$/, "\n"), { mode: 0o600 });
+            '
 
             if [ "$BEFORE_PKG" != "$AFTER_PKG" ]; then
               echo "package.json mudou, instalando dependencias..."

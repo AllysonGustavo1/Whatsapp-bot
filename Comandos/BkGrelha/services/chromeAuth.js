@@ -13,13 +13,29 @@ const { snapshotMensagensEmail, aguardarCodigoBk } = require("./emailCode");
 
 puppeteer.use(StealthPlugin());
 
-const AUTH_URL =
-  "REDACTED_BK_AUTH_URL";
+function exigirEnv(nome) {
+  const valor = String(process.env[nome] || "").trim();
+  if (!valor) {
+    throw new Error(
+      `Variavel de ambiente ${nome} nao configurada. Defina no .env ou nos GitHub Secrets.`
+    );
+  }
+  return valor;
+}
+
 const REDIRECT_URI = "burgerking.com.br.appandroid:/oauth2redirect";
-const CUSTOMER_API_BASE = "REDACTED_BK_CUSTOMER_API_BASE";
-const CUSTOMER_API_KEY =
-  "REDACTED_BK_CUSTOMER_API_KEY";
-const CUSTOMER_API_TOKEN = "REDACTED_BK_CUSTOMER_API_TOKEN";
+function getAuthUrl() {
+  return exigirEnv("BK_AUTH_URL");
+}
+function getCustomerApiBase() {
+  return exigirEnv("BK_CUSTOMER_API_BASE");
+}
+function getCustomerApiKey() {
+  return exigirEnv("BK_CUSTOMER_API_KEY");
+}
+function getCustomerApiToken() {
+  return exigirEnv("BK_CUSTOMER_API_TOKEN");
+}
 
 const NOMES_PRIMEIROS = [
   "Lucas",
@@ -233,8 +249,8 @@ function customerApiHeaders(accessToken) {
     "app-device": "samsung SM-G977N - Android 9 (SDK: 28)",
     "app-platform": "android",
     "app-version": "5.18.0 (5420)",
-    "x-api-key": CUSTOMER_API_KEY,
-    "x-api-token": CUSTOMER_API_TOKEN,
+    "x-api-key": getCustomerApiKey(),
+    "x-api-token": getCustomerApiToken(),
   };
 }
 
@@ -243,7 +259,7 @@ async function completarCadastroZamp(accessToken, { onLog } = {}) {
   const headers = customerApiHeaders(accessToken);
 
   let stateRes = await httpRequestJson(
-    `${CUSTOMER_API_BASE}/customer/enrollment/current_state`,
+    `${getCustomerApiBase()}/customer/enrollment/current_state`,
     { method: "GET", headers }
   );
 
@@ -334,7 +350,7 @@ async function autenticarContaNoChrome({ email, senha, cpf, onLog } = {}) {
   const snapshotEmail = await snapshotMensagensEmail({ email, senha });
 
   const { verifier, challenge, state } = gerarPkce();
-  const authUrl = new URL(AUTH_URL);
+  const authUrl = new URL(getAuthUrl());
   authUrl.searchParams.set("client_id", "app-bk");
   authUrl.searchParams.set("redirect_uri", REDIRECT_URI);
   authUrl.searchParams.set("response_type", "code");
