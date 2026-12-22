@@ -19,6 +19,12 @@
     "ativo": true,
     "autorizados": ["*"]
   },
+  "cupons-shopee": {
+    "ativo": true,
+    "autorizados": ["*"],
+    "canalNome": "Fada dos Cupons",
+    "canalJid": null
+  },
   "americanas": {
     "ativo": true,
     "autorizados": ["*"]

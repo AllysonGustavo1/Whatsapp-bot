@@ -54,6 +54,7 @@ const {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   isJidBroadcast,
+  isJidNewsletter,
 } = require("@whiskeysockets/baileys");
 const { criarMembro } = require("./Comandos/CacauShowGenerator");
 const { encurtarLink } = require("./Comandos/Encurtador");
@@ -67,6 +68,10 @@ const {
   iniciarAgendadorDiarioCampanha,
 } = require("./Comandos/BoticarioMimo");
 const { monitorBoticario } = require("./Comandos/BoticarioMimo/monitor");
+const {
+  monitorCuponsShopee,
+  parseCuponsShopeeCommand,
+} = require("./Comandos/CuponsShopee");
 const {
   buildAmericanasHelpMessage,
   parseAmericanasCommand,
@@ -112,6 +117,7 @@ const COMMANDS = {
   encurtar: ["encurtar"],
   fuel: ["fuel"],
   boticariomimo: ["boticariomimo", "boticario", "mimo"],
+  "cupons-shopee": ["cupons-shopee", "cuponsshopee", "cupom-shopee", "cupomshopee"],
   americanas: ["americanas", "ame"],
   bk: ["bk", "bkgrelha", "grelha"],
 };
@@ -125,6 +131,12 @@ const DEFAULT_COMMANDS_CONFIG = {
     ativo: true,
     autorizados: ["*"],
     campanha: "floratta-blue-crystal-14-2026",
+  },
+  "cupons-shopee": {
+    ativo: true,
+    autorizados: ["*"],
+    canalNome: "Fada dos Cupons",
+    canalJid: null,
   },
   americanas: { ativo: true, autorizados: ["*"] },
   bk: { ativo: true, autorizados: ["*"] },
@@ -313,6 +325,7 @@ function buildHelpMessage(config) {
     `/encurtar {link} - ${label("encurtar")}`,
     `/fuel {p.gasolina} {p.etanol} {km/l gas} {km/l eta} - ${label("fuel")}`,
     `/boticariomimo [cidade] - ${label("boticariomimo")}`,
+    `/cupons-shopee - ${label("cupons-shopee")}`,
     `/americanas - ${label("americanas")}`,
     `/bk - ${label("bk")}`,
   ].join("\n");
@@ -453,6 +466,14 @@ async function handleMessage(sock, message) {
     const messageId = message.key?.id;
     if (isDuplicateMessage(messageId)) return;
 
+    // Mensagens de Canais do WhatsApp (@newsletter) são encaminhadas para o monitor de cupons
+    if (isJidNewsletter(message.key.remoteJid)) {
+      await monitorCuponsShopee.processarMensagemCanal(sock, message, {
+        origem: "realtime",
+      });
+      return;
+    }
+
     // Ignora mensagens antigas (mais de 60s) para evitar reexecutar comandos do histórico sincronizado
     const msgTime = Number(message.messageTimestamp || 0);
     const nowSec = Math.floor(Date.now() / 1000);
@@ -503,6 +524,7 @@ async function handleMessage(sock, message) {
     const encurtarData = parseEncurtarCommand(content);
     const fuelData = parseFuelCommand(content, PREFIX, COMMANDS.fuel);
     const boticarioMimoData = parseBoticarioMimoCommand(content);
+    const cuponsShopeeData = parseCuponsShopeeCommand(content, PREFIX);
     const americanasData = parseAmericanasCommand(content, PREFIX);
     const bkData = parseBkCommand(content, PREFIX);
 
@@ -761,6 +783,38 @@ async function handleMessage(sock, message) {
         }
       }
 
+      return;
+    }
+
+    // /cupons-shopee [canal <link> | status]
+    if (cuponsShopeeData) {
+      if (!(await checkCommandAccess("cupons-shopee"))) return;
+
+      if (cuponsShopeeData.tipo === "status") {
+        await sendTextWithLog(sock, from, monitorCuponsShopee.obterStatus(from));
+        return;
+      }
+
+      if (cuponsShopeeData.tipo === "canal") {
+        if (!cuponsShopeeData.valor) {
+          await sendTextWithLog(sock, from, monitorCuponsShopee.obterStatus(from));
+          return;
+        }
+        await sendTextWithLog(
+          sock,
+          from,
+          "🔎 Consultando canal no WhatsApp..."
+        );
+        const resCanal = await monitorCuponsShopee.configurarCanal(
+          sock,
+          cuponsShopeeData.valor
+        );
+        await sendTextWithLog(sock, from, resCanal.mensagem);
+        return;
+      }
+
+      const resultadoToggle = monitorCuponsShopee.alternar(from);
+      await sendTextWithLog(sock, from, resultadoToggle.mensagem);
       return;
     }
 
@@ -1430,6 +1484,11 @@ async function connectToWhatsApp({ forcarVersao = false } = {}) {
       monitorBoticario.iniciar({
         getSock: () => currentSock,
         sendTextWithLog,
+      });
+      monitorCuponsShopee.iniciar({
+        getSock: () => currentSock,
+        sendTextWithLog,
+        sendImageWithLog,
       });
       iniciarAgendadorDiarioCampanha();
 
