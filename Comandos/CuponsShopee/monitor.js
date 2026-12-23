@@ -11,8 +11,9 @@ const MONITORES_FILE = path.join(process.cwd(), "cupons-shopee-monitores.json");
 const CONFIG_FILE = path.join(process.cwd(), "comandos-config.json");
 
 const CANAL_NOME_PADRAO = "Fada dos Cupons";
-const INTERVALO_POLLING_MS = 30 * 1000; // 30 segundos (fallback caso live_updates não entregue)
+const INTERVALO_POLLING_MS = 8 * 1000; // 8 segundos (busca ativa de novas postagens no canal)
 const MAX_IDADE_MSG_MS = 5 * 60 * 1000; // ignora mensagens com mais de 5 min
+const TIMEOUT_DOWNLOAD_IMAGEM_MS = 4 * 1000; // não atrasa o alerta se a mídia demorar
 const MAX_IDS_PROCESSADOS = 500;
 
 function normalizarTexto(texto = "") {
@@ -503,18 +504,24 @@ class MonitorCuponsShopee {
         return;
       }
 
+      const atrasoSeg = Math.max(0, Math.round((Date.now() - msgTimeMs) / 1000));
       console.log(
-        `[MONITOR CUPONS SHOPEE] Cupom detectado via ${origem} em "${this.canalNome}"! Enviando para ${this.monitores.size} chat(s)...`
+        `[MONITOR CUPONS SHOPEE] Cupom detectado via ${origem} em "${this.canalNome}" (atraso: ${atrasoSeg}s)! Enviando para ${this.monitores.size} chat(s)...`
       );
 
-      // Tenta baixar a imagem uma única vez se a postagem do canal tiver mídia
+      // Tenta baixar a imagem uma única vez com timeout curto para não atrasar o cupom
       let imagemBuffer = null;
       if (temImagem(message.message)) {
         try {
-          imagemBuffer = await downloadMediaMessage(message, "buffer", {});
+          imagemBuffer = await Promise.race([
+            downloadMediaMessage(message, "buffer", {}),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("timeout ao baixar imagem")), TIMEOUT_DOWNLOAD_IMAGEM_MS)
+            ),
+          ]);
         } catch (errImg) {
           console.warn(
-            "[MONITOR CUPONS SHOPEE] Não foi possível baixar imagem da postagem, enviando só o texto:",
+            "[MONITOR CUPONS SHOPEE] Não foi possível baixar imagem a tempo, enviando só o texto:",
             errImg?.message
           );
         }
@@ -586,22 +593,58 @@ class MonitorCuponsShopee {
     }
   }
 
+  async buscarMensagensRecentesCanal(sock, count = 5) {
+    // Usa o IQ <messages type="jid" count="..."/> que retorna o <plaintext> real das postagens.
+    // (O newsletterFetchMessages padrão do Baileys 6.7 envia <message_updates>, que só retorna
+    // atualizações de reações/visualizações sem o corpo das novas mensagens.)
+    if (typeof sock.query === "function" && typeof sock.generateMessageTag === "function") {
+      return await sock.query({
+        tag: "iq",
+        attrs: {
+          id: sock.generateMessageTag(),
+          type: "get",
+          xmlns: "newsletter",
+          to: this.canalJid,
+        },
+        content: [
+          {
+            tag: "messages",
+            attrs: {
+              type: "jid",
+              count: String(count),
+            },
+          },
+        ],
+      });
+    }
+
+    if (typeof sock.newsletterFetchMessages === "function") {
+      return await sock.newsletterFetchMessages(this.canalJid, count);
+    }
+
+    return null;
+  }
+
   async executarRodadaPolling() {
     if (this.emExecucaoPolling) return;
     if (this.monitores.size === 0 || !this.canalJid) return;
 
     const sock = typeof this.getSock === "function" ? this.getSock() : null;
-    if (!sock?.ws?.isOpen || typeof sock.newsletterFetchMessages !== "function") {
+    if (!sock?.ws?.isOpen) {
       return;
     }
 
     this.emExecucaoPolling = true;
     try {
-      const resultNode = await sock.newsletterFetchMessages(this.canalJid, 5);
-      const updatesNode = getBinaryNodeChild(resultNode, "message_updates");
-      if (!updatesNode) return;
+      const resultNode = await this.buscarMensagensRecentesCanal(sock, 5);
+      if (!resultNode) return;
 
-      const msgNodes = getBinaryNodeChildren(updatesNode, "message");
+      const containerNode =
+        getBinaryNodeChild(resultNode, "messages") ||
+        getBinaryNodeChild(resultNode, "message_updates");
+      if (!containerNode) return;
+
+      const msgNodes = getBinaryNodeChildren(containerNode, "message");
       for (const node of msgNodes) {
         const plaintextNode = getBinaryNodeChild(node, "plaintext");
         if (!plaintextNode?.content) continue;
@@ -615,7 +658,7 @@ class MonitorCuponsShopee {
           const fullMessage = {
             key: {
               remoteJid: this.canalJid,
-              id: node.attrs?.message_id || node.attrs?.server_id,
+              id: node.attrs?.id || node.attrs?.message_id || node.attrs?.server_id,
               server_id: node.attrs?.server_id,
               fromMe: false,
             },
