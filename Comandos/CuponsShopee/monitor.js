@@ -25,8 +25,12 @@ function normalizarTexto(texto = "") {
 
 function ehCupomShopee(texto = "") {
   if (!texto) return false;
-  const norm = normalizarTexto(texto);
-  return norm.includes("CUPOM SHOPEE") || norm.includes("CUPONS SHOPEE");
+  const limpo = String(texto)
+    .replace(/[*_~`]/g, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase();
+  return /🚨\s*CUPOM\s+SHOPEE\s*🚨/.test(limpo);
 }
 
 function extrairCodigoConviteCanal(entrada = "") {
