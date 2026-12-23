@@ -2,7 +2,6 @@ const fs = require("fs");
 const path = require("path");
 const {
   proto,
-  downloadMediaMessage,
   getBinaryNodeChild,
   getBinaryNodeChildren,
 } = require("@whiskeysockets/baileys");
@@ -13,7 +12,6 @@ const CONFIG_FILE = path.join(process.cwd(), "comandos-config.json");
 const CANAL_NOME_PADRAO = "Fada dos Cupons";
 const INTERVALO_POLLING_MS = 8 * 1000; // 8 segundos (busca ativa de novas postagens no canal)
 const MAX_IDADE_MSG_MS = 5 * 60 * 1000; // ignora mensagens com mais de 5 min
-const TIMEOUT_DOWNLOAD_IMAGEM_MS = 4 * 1000; // não atrasa o alerta se a mídia demorar
 const MAX_IDS_PROCESSADOS = 500;
 
 function normalizarTexto(texto = "") {
@@ -80,11 +78,6 @@ function extrairTextoMensagem(rawMessage) {
     inner.listResponseMessage?.title ||
     ""
   ).trim();
-}
-
-function temImagem(rawMessage) {
-  const inner = desembrulharMensagem(rawMessage);
-  return Boolean(inner?.imageMessage);
 }
 
 function lerConfigCanal() {
@@ -509,24 +502,6 @@ class MonitorCuponsShopee {
         `[MONITOR CUPONS SHOPEE] Cupom detectado via ${origem} em "${this.canalNome}" (atraso: ${atrasoSeg}s)! Enviando para ${this.monitores.size} chat(s)...`
       );
 
-      // Tenta baixar a imagem uma única vez com timeout curto para não atrasar o cupom
-      let imagemBuffer = null;
-      if (temImagem(message.message)) {
-        try {
-          imagemBuffer = await Promise.race([
-            downloadMediaMessage(message, "buffer", {}),
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("timeout ao baixar imagem")), TIMEOUT_DOWNLOAD_IMAGEM_MS)
-            ),
-          ]);
-        } catch (errImg) {
-          console.warn(
-            "[MONITOR CUPONS SHOPEE] Não foi possível baixar imagem a tempo, enviando só o texto:",
-            errImg?.message
-          );
-        }
-      }
-
       const mensagemFormatada = [
         "🚨 *NOVO CUPOM SHOPEE DETECTADO!*",
         `📢 Canal: *${this.canalNome}*`,
@@ -547,7 +522,7 @@ class MonitorCuponsShopee {
         }
 
         try {
-          await this.enviarNotificacao(chatId, mensagemFormatada, imagemBuffer);
+          await this.enviarNotificacao(chatId, mensagemFormatada);
           dados.ultimaNotificacaoEm = agora;
           enviados++;
         } catch (errEnvio) {
@@ -570,19 +545,10 @@ class MonitorCuponsShopee {
     }
   }
 
-  async enviarNotificacao(to, texto, imagemBuffer = null) {
+  async enviarNotificacao(to, texto) {
     const sock = typeof this.getSock === "function" ? this.getSock() : null;
     if (!sock) {
       console.warn("[MONITOR CUPONS SHOPEE] Socket do WhatsApp não disponível para envio.");
-      return;
-    }
-
-    if (Buffer.isBuffer(imagemBuffer) && imagemBuffer.length > 0) {
-      if (typeof this.sendImageWithLog === "function") {
-        await this.sendImageWithLog(sock, to, imagemBuffer, texto);
-      } else {
-        await sock.sendMessage(to, { image: imagemBuffer, caption: texto });
-      }
       return;
     }
 
